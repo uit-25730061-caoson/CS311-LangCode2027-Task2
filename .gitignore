@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Raw dataset & archives (download from https://langcode2027.github.io/task2/data/)
+data/raw/*.csv
+scorer/scorer.zip
+
+# Model checkpoints & large artifacts
+*.pt
+*.pth
+*.bin
+*.safetensors
+outputs/
+submissions/
+
+# Environment & OS
+.env
+.DS_Store
+Thumbs.db
