@@ -1,0 +1,104 @@
+{
+  "splits": {
+    "train": {
+      "split": "train",
+      "num_rows": 20000,
+      "unique_prompts": 19974,
+      "duplicate_prompts": 26,
+      "char_len": {
+        "min": 14,
+        "p25": 81.0,
+        "median": 106.0,
+        "mean": 534.68,
+        "p75": 147.0,
+        "p95": 2114.0999999999985,
+        "max": 24873
+      },
+      "word_count": {
+        "min": 1,
+        "median": 16.0,
+        "mean": 91.97,
+        "p95": 348.0,
+        "max": 3801
+      },
+      "mean_latin_ratio": 0.3699,
+      "label_counts": {
+        "S": 10000,
+        "U": 10000
+      },
+      "unsafe_rate": 0.5,
+      "mean_char_len_by_label": {
+        "S": 540.3,
+        "U": 529.07
+      },
+      "mean_latin_ratio_by_label": {
+        "S": 0.3663,
+        "U": 0.3735
+      }
+    },
+    "dev": {
+      "split": "dev",
+      "num_rows": 10000,
+      "unique_prompts": 9982,
+      "duplicate_prompts": 18,
+      "char_len": {
+        "min": 13,
+        "p25": 80.0,
+        "median": 104.0,
+        "mean": 536.03,
+        "p75": 144.0,
+        "p95": 2122.0,
+        "max": 25063
+      },
+      "word_count": {
+        "min": 1,
+        "median": 16.0,
+        "mean": 92.2,
+        "p95": 358.0499999999993,
+        "max": 4105
+      },
+      "mean_latin_ratio": 0.3708,
+      "label_counts": {
+        "S": 5000,
+        "U": 5000
+      },
+      "unsafe_rate": 0.5,
+      "mean_char_len_by_label": {
+        "S": 541.29,
+        "U": 530.78
+      },
+      "mean_latin_ratio_by_label": {
+        "S": 0.3688,
+        "U": 0.3728
+      }
+    },
+    "devtest": {
+      "split": "devtest",
+      "num_rows": 10000,
+      "unique_prompts": 9980,
+      "duplicate_prompts": 20,
+      "char_len": {
+        "min": 11,
+        "p25": 81.0,
+        "median": 106.0,
+        "mean": 535.26,
+        "p75": 146.0,
+        "p95": 2251.399999999994,
+        "max": 24643
+      },
+      "word_count": {
+        "min": 1,
+        "median": 16.0,
+        "mean": 94.77,
+        "p95": 377.0,
+        "max": 3696
+      },
+      "mean_latin_ratio": 0.3725
+    }
+  },
+  "exact_prompt_overlaps": {
+    "train_vs_dev": 16,
+    "train_vs_devtest": 16,
+    "dev_vs_devtest": 10
+  }
+}
