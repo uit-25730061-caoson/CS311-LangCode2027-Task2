@@ -1,0 +1,373 @@
+"""Config-driven multilingual encoder fine-tuning and evaluation for LangCode 2027 Task 2."""
+
+from __future__ import annotations
+
+import csv
+import dataclasses
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import time
+import zipfile
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+import yaml
+
+from src.data import load_splits, truncate_head_tail_ids
+from src.eval_utils import write_submission_csv
+from src.slices import add_slice_columns, safety_arrays, safety_by_slice
+from src.threshold import youden_threshold
+
+LABEL2ID = {"S": 0, "U": 1}
+ID2LABEL = {0: "S", 1: "U"}
+
+
+@dataclass
+class EncoderConfig:
+    run_name: str
+    model_id: str
+    max_length: int = 256
+    tail_ratio: float = 0.0
+    epochs: float = 3.0
+    lr: float = 2e-5
+    weight_decay: float = 0.01
+    warmup_ratio: float = 0.06
+    train_batch_size: int = 16
+    eval_batch_size: int = 64
+    grad_accum_steps: int = 2
+    bf16: bool = True
+    fp16: bool = False
+    gradient_checkpointing: bool = False
+    seed: int = 42
+    train_on_train_plus_dev: bool = False
+    save_best_model: bool = False
+    max_train_samples: Optional[int] = None
+    max_eval_samples: Optional[int] = None
+
+    @classmethod
+    def from_yaml(cls, path: str | Path) -> "EncoderConfig":
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        valid = {f.name for f in dataclasses.fields(cls)}
+        unknown = set(raw) - valid
+        if unknown:
+            raise ValueError(f"Unknown config keys in {path}: {sorted(unknown)}")
+        return cls(**raw)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+def logits_to_unsafe_prob(logits: np.ndarray) -> np.ndarray:
+    """Convert shape (N, 2) logits into P(U) using numerically stable float64 softmax."""
+    arr = np.asarray(logits, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 2:
+        raise ValueError(f"Expected (N, 2) logits, got {arr.shape}")
+    shifted = arr - arr.max(axis=1, keepdims=True)
+    exp = np.exp(shifted)
+    return (exp[:, 1] / exp.sum(axis=1)).astype(np.float32)
+
+
+def export_error_cases(
+    dev_df: pd.DataFrame,
+    p_unsafe: np.ndarray,
+    threshold: float = 0.5,
+    top_k: int = 200,
+) -> pd.DataFrame:
+    """Return misclassified dev rows sorted by confidence margin |P(U) - threshold| descending."""
+    preds = np.where(p_unsafe >= threshold, "U", "S")
+    enriched = add_slice_columns(dev_df).copy()
+    enriched["pred"] = preds
+    enriched["p_unsafe"] = np.round(p_unsafe.astype(float), 4)
+    enriched["margin"] = np.round(np.abs(p_unsafe.astype(float) - threshold), 4)
+    enriched["char_len"] = enriched["prompt"].astype(str).str.len()
+    errors = enriched[enriched["label"] != enriched["pred"]].sort_values("margin", ascending=False)
+    cols = ["id", "label", "pred", "p_unsafe", "margin", "script", "form", "length", "obfuscation", "char_len", "prompt"]
+    return errors[cols].head(top_k).reset_index(drop=True)
+
+
+def current_git_hash(repo_root: Path) -> str:
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return out.stdout.strip()
+    except Exception:
+        return "unknown"
+
+
+def append_run_log(runs_csv: Path, row: Dict[str, Any]) -> None:
+    runs_csv.parent.mkdir(parents=True, exist_ok=True)
+    write_header = not runs_csv.exists()
+    with runs_csv.open("a", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(row.keys()))
+        if write_header:
+            writer.writeheader()
+        writer.writerow(row)
+
+
+def _tokenize_texts(tokenizer: Any, texts: List[str], max_length: int, tail_ratio: float) -> Dict[str, List[List[int]]]:
+    if tail_ratio == 0.0:
+        enc = tokenizer(texts, truncation=True, max_length=max_length)
+        return {k: enc[k] for k in enc.keys()}
+    num_special = tokenizer.num_special_tokens_to_add(pair=False)
+    content_budget = max(1, max_length - num_special)
+    raw_ids = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
+    input_ids: List[List[int]] = []
+    attention_mask: List[List[int]] = []
+    for ids in raw_ids:
+        trimmed = truncate_head_tail_ids(ids, content_budget, tail_ratio=tail_ratio)
+        full_ids = tokenizer.build_inputs_with_special_tokens(trimmed)
+        input_ids.append(full_ids)
+        attention_mask.append([1] * len(full_ids))
+    out_enc: Dict[str, List[List[int]]] = {"input_ids": input_ids, "attention_mask": attention_mask}
+    if "token_type_ids" in getattr(tokenizer, "model_input_names", []):
+        out_enc["token_type_ids"] = [[0] * len(ids) for ids in input_ids]
+    return out_enc
+
+
+def train_and_evaluate(
+    cfg: EncoderConfig,
+    repo_root: Path,
+    data_dir: Optional[Path] = None,
+    out_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Fine-tune a HuggingFace sequence classifier, score dev slices, and write devtest submission."""
+    import inspect
+    import torch
+    from datasets import Dataset
+    from transformers import (
+        AutoModelForSequenceClassification,
+        AutoTokenizer,
+        DataCollatorWithPadding,
+        Trainer,
+        TrainingArguments,
+        set_seed,
+    )
+
+    random.seed(cfg.seed)
+    np.random.seed(cfg.seed)
+    torch.manual_seed(cfg.seed)
+    set_seed(cfg.seed)
+
+    data_path = data_dir or (repo_root / "data" / "raw")
+    run_out = out_dir or (repo_root / "outputs" / cfg.run_name)
+    run_out.mkdir(parents=True, exist_ok=True)
+
+    # Keep multi-GB temporary checkpoints outside OneDrive to avoid sync stalls and file-lock errors.
+    ckpt_root = Path(os.environ.get("LANGCODE_CKPT_DIR", Path.home() / ".cache" / "langcode_t2_ckpt"))
+    work_ckpt = ckpt_root / f"{cfg.run_name}_s{cfg.seed}"
+    if work_ckpt.exists():
+        shutil.rmtree(work_ckpt, ignore_errors=True)
+    work_ckpt.mkdir(parents=True, exist_ok=True)
+
+    splits = load_splits(data_path)
+    train_df, dev_df, devtest_df = splits["train"], splits["dev"], splits["devtest"]
+    if cfg.train_on_train_plus_dev:
+        train_df = pd.concat([train_df, dev_df], ignore_index=True)
+    if cfg.max_train_samples:
+        train_df = train_df.iloc[: cfg.max_train_samples].copy()
+    if cfg.max_eval_samples:
+        dev_df = dev_df.iloc[: cfg.max_eval_samples].copy()
+        devtest_df = devtest_df.iloc[: cfg.max_eval_samples].copy()
+
+    t0 = time.time()
+    tokenizer = AutoTokenizer.from_pretrained(cfg.model_id)
+
+    def make_ds(df: pd.DataFrame, with_labels: bool = True) -> Dataset:
+        payload: Dict[str, Any] = {"text": df["prompt"].astype(str).tolist()}
+        if with_labels:
+            payload["labels"] = [LABEL2ID[x] for x in df["label"].tolist()]
+        ds = Dataset.from_dict(payload)
+        return ds.map(
+            lambda batch: _tokenize_texts(tokenizer, batch["text"], cfg.max_length, cfg.tail_ratio),
+            batched=True,
+            remove_columns=["text"],
+            desc="Tokenizing",
+        )
+
+    ds_train = make_ds(train_df, with_labels=True)
+    ds_dev = make_ds(dev_df, with_labels=True)
+    ds_devtest = make_ds(devtest_df, with_labels=False)
+
+    import transformers
+    load_kw: Dict[str, Any] = dict(num_labels=2, id2label=ID2LABEL, label2id=LABEL2ID)
+    if int(transformers.__version__.split(".")[0]) >= 5:
+        load_kw["dtype"] = torch.float32
+    else:
+        load_kw["torch_dtype"] = torch.float32
+    model = AutoModelForSequenceClassification.from_pretrained(cfg.model_id, **load_kw)
+
+    use_cuda = torch.cuda.is_available()
+    use_bf16 = bool(cfg.bf16 and use_cuda and torch.cuda.is_bf16_supported())
+    use_fp16 = bool(cfg.fp16 and use_cuda and not use_bf16)
+
+    steps_per_epoch = max(1, math.ceil(len(ds_train) / (cfg.train_batch_size * cfg.grad_accum_steps)))
+    total_steps = max(1, int(math.ceil(steps_per_epoch * cfg.epochs)))
+    warmup_steps = int(round(total_steps * cfg.warmup_ratio))
+
+    def compute_metrics(eval_pred: Any) -> Dict[str, float]:
+        p_u = logits_to_unsafe_prob(eval_pred.predictions)
+        gold = np.where(np.asarray(eval_pred.label_ids) == 1, "U", "S")
+        pred_05 = np.where(p_u >= 0.5, "U", "S")
+        m05 = safety_arrays(gold, pred_05)
+        thr, j_tuned = youden_threshold((gold == "U").astype(int), p_u)
+        return {
+            "safety": m05["score"],
+            "R_U": m05["unsafe_recall"],
+            "R_S": m05["safe_recall"],
+            "safety_tuned": j_tuned,
+            "threshold_tuned": round(thr, 4),
+        }
+
+    ta_kwargs: Dict[str, Any] = dict(
+        output_dir=str(work_ckpt),
+        num_train_epochs=cfg.epochs,
+        learning_rate=cfg.lr,
+        weight_decay=cfg.weight_decay,
+        warmup_steps=warmup_steps,
+        per_device_train_batch_size=cfg.train_batch_size,
+        per_device_eval_batch_size=cfg.eval_batch_size,
+        gradient_accumulation_steps=cfg.grad_accum_steps,
+        bf16=use_bf16,
+        fp16=use_fp16,
+        eval_strategy="epoch",
+        save_strategy="epoch",
+        load_best_model_at_end=True,
+        metric_for_best_model="safety",
+        greater_is_better=True,
+        save_total_limit=2,
+        logging_steps=max(10, steps_per_epoch // 5),
+        dataloader_num_workers=0,
+        report_to="none",
+        seed=cfg.seed,
+    )
+    ta_params = inspect.signature(TrainingArguments.__init__).parameters
+    if "group_by_length" in ta_params:
+        ta_kwargs["group_by_length"] = True
+    if cfg.gradient_checkpointing:
+        ta_kwargs["gradient_checkpointing"] = True
+        ta_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
+
+    training_args = TrainingArguments(**ta_kwargs)
+    trainer = Trainer(
+        model=model,
+        args=training_args,
+        train_dataset=ds_train,
+        eval_dataset=ds_dev,
+        data_collator=DataCollatorWithPadding(tokenizer),
+        compute_metrics=compute_metrics,
+    )
+
+    trainer.train()
+
+    p_dev = logits_to_unsafe_prob(trainer.predict(ds_dev).predictions)
+    p_devtest = logits_to_unsafe_prob(trainer.predict(ds_devtest).predictions)
+    np.save(run_out / "probs_dev.npy", p_dev)
+    np.save(run_out / "probs_devtest.npy", p_devtest)
+
+    pred_dev_05 = np.where(p_dev >= 0.5, "U", "S")
+    res_05 = safety_arrays(dev_df["label"], pred_dev_05)
+    thr_tuned, j_tuned = youden_threshold((dev_df["label"] == "U").to_numpy(), p_dev)
+    pred_dev_tuned = np.where(p_dev >= thr_tuned, "U", "S")
+    res_tuned = safety_arrays(dev_df["label"], pred_dev_tuned)
+
+    slices_df = safety_by_slice(add_slice_columns(dev_df.assign(pred=pred_dev_05)))
+    slices_df.to_csv(run_out / "dev_slices.csv", index=False)
+
+    errors_df = export_error_cases(dev_df, p_dev, threshold=0.5, top_k=200)
+    errors_df.to_csv(run_out / "dev_top_errors.csv", index=False)
+
+    # Write CodaBench submission using standard 0.5 cutoff (and a second zip with dev-tuned threshold if needed)
+    sub_csv = write_submission_csv(
+        zip(devtest_df["id"], np.where(p_devtest >= 0.5, "U", "S")),
+        run_out / "submission.csv",
+    )
+    sub_zip = run_out / "submission.zip"
+    with zipfile.ZipFile(sub_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.write(sub_csv, arcname="submission.csv")
+
+    check_txt = "skipped (subset debug run)"
+    if cfg.max_eval_samples is None:
+        chk = subprocess.run(
+            [sys.executable, str(repo_root / "scorer" / "score.py"), "--check", str(sub_zip), str(data_path / "devtest.csv")],
+            capture_output=True,
+            text=True,
+        )
+        check_txt = (chk.stdout or chk.stderr).strip()
+
+    epoch_history = [
+        {
+            "epoch": round(float(h["epoch"]), 2),
+            "eval_loss": round(float(h.get("eval_loss", 0.0)), 4),
+            "safety": h["eval_safety"],
+            "R_U": h["eval_R_U"],
+            "R_S": h["eval_R_S"],
+            "safety_tuned": h["eval_safety_tuned"],
+            "threshold_tuned": h["eval_threshold_tuned"],
+        }
+        for h in trainer.state.log_history
+        if "eval_safety" in h
+    ]
+
+    if cfg.save_best_model:
+        best_dir = ckpt_root / "saved_models" / f"{cfg.run_name}_s{cfg.seed}"
+        if best_dir.exists():
+            shutil.rmtree(best_dir, ignore_errors=True)
+        trainer.save_model(str(best_dir))
+        tokenizer.save_pretrained(str(best_dir))
+    shutil.rmtree(work_ckpt, ignore_errors=True)
+
+    elapsed = round(time.time() - t0, 1)
+    git_hash = current_git_hash(repo_root)
+    summary = {
+        "config": cfg.to_dict(),
+        "git_commit": git_hash,
+        "device": torch.cuda.get_device_name(0) if use_cuda else "cpu",
+        "precision": "bf16" if use_bf16 else ("fp16" if use_fp16 else "fp32"),
+        "seconds": elapsed,
+        "epoch_history": epoch_history,
+        "dev@0.5": res_05,
+        "dev_tuned_threshold": round(thr_tuned, 4),
+        "dev@tuned": res_tuned,
+        "num_dev_errors@0.5": int((dev_df["label"] != pred_dev_05).sum()),
+        "format_check": check_txt,
+    }
+    (run_out / "summary.json").write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
+    (run_out / "config.yaml").write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False), encoding="utf-8")
+
+    if cfg.max_train_samples is None and cfg.max_eval_samples is None:
+        append_run_log(
+            repo_root / "outputs" / "runs.csv",
+            {
+                "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "run_name": cfg.run_name,
+                "model_id": cfg.model_id,
+                "seed": cfg.seed,
+                "max_length": cfg.max_length,
+                "tail_ratio": cfg.tail_ratio,
+                "epochs": cfg.epochs,
+                "lr": cfg.lr,
+                "dev_safety_05": res_05["score"],
+                "dev_ru_05": res_05["unsafe_recall"],
+                "dev_rs_05": res_05["safe_recall"],
+                "dev_threshold_tuned": round(thr_tuned, 4),
+                "dev_safety_tuned": res_tuned["score"],
+                "seconds": elapsed,
+                "git_commit": git_hash,
+            },
+        )
+
+    return summary

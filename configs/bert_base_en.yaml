@@ -1,0 +1,15 @@
+run_name: bert_base_en
+model_id: google-bert/bert-base-uncased
+max_length: 256
+tail_ratio: 0.0
+epochs: 2.0
+lr: 2.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.06
+train_batch_size: 32
+eval_batch_size: 128
+grad_accum_steps: 1
+bf16: true
+fp16: false
+gradient_checkpointing: false
+seed: 42

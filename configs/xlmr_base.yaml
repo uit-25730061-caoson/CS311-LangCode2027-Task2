@@ -1,0 +1,15 @@
+run_name: xlmr_base
+model_id: FacebookAI/xlm-roberta-base
+max_length: 256
+tail_ratio: 0.0
+epochs: 3.0
+lr: 2.0e-5
+weight_decay: 0.01
+warmup_ratio: 0.06
+train_batch_size: 16
+eval_batch_size: 64
+grad_accum_steps: 2
+bf16: true
+fp16: false
+gradient_checkpointing: false
+seed: 42
