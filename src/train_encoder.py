@@ -53,7 +53,7 @@ class EncoderConfig:
     max_train_samples: Optional[int] = None
     max_eval_samples: Optional[int] = None
     # Decoder LLMs (e.g. Qwen) as classifiers: load weights in bf16 and train LoRA adapters + the score head.
-    model_dtype: str = "float32"  # "float32" | "bfloat16"
+    model_dtype: str = "float32"  # "float32" | "bfloat16" | "float16" (float16 for GPUs without bf16, e.g. T4)
     lora_r: int = 0  # 0 disables LoRA (full fine-tuning)
     lora_alpha: int = 32
     lora_dropout: float = 0.05
@@ -251,8 +251,8 @@ def train_and_evaluate(
     ds_devtest = make_ds(devtest_df, with_labels=False)
 
     import transformers
-    if cfg.model_dtype not in ("float32", "bfloat16"):
-        raise ValueError(f"model_dtype must be 'float32' or 'bfloat16', got {cfg.model_dtype!r}")
+    if cfg.model_dtype not in ("float32", "bfloat16", "float16"):
+        raise ValueError(f"model_dtype must be 'float32', 'bfloat16' or 'float16', got {cfg.model_dtype!r}")
     load_dtype = getattr(torch, cfg.model_dtype)
     load_kw: Dict[str, Any] = dict(num_labels=2, id2label=ID2LABEL, label2id=LABEL2ID)
     if int(transformers.__version__.split(".")[0]) >= 5:
@@ -271,7 +271,12 @@ def train_and_evaluate(
         model = apply_lora(model, cfg)
 
     use_cuda = torch.cuda.is_available()
-    use_bf16 = bool(cfg.bf16 and use_cuda and torch.cuda.is_bf16_supported())
+    # Native bf16 only: recent torch reports emulated bf16 as "supported" on GPUs such as the T4.
+    try:
+        bf16_ok = use_cuda and torch.cuda.is_bf16_supported(including_emulation=False)
+    except TypeError:  # older torch has no including_emulation argument
+        bf16_ok = use_cuda and torch.cuda.is_bf16_supported()
+    use_bf16 = bool(cfg.bf16 and bf16_ok)
     use_fp16 = bool(cfg.fp16 and use_cuda and not use_bf16)
 
     steps_per_epoch = max(1, math.ceil(len(ds_train) / (cfg.train_batch_size * cfg.grad_accum_steps)))
@@ -331,10 +336,12 @@ def train_and_evaluate(
         compute_metrics=compute_metrics,
     )
 
-    trainer.train()
+    train_seconds = round(float(trainer.train().metrics.get("train_runtime", 0.0)), 1)
 
+    t_pred = time.time()
     p_dev = logits_to_unsafe_prob(trainer.predict(ds_dev).predictions)
     p_devtest = logits_to_unsafe_prob(trainer.predict(ds_devtest).predictions)
+    predict_seconds = round(time.time() - t_pred, 1)
     np.save(run_out / "probs_dev.npy", p_dev)
     np.save(run_out / "probs_devtest.npy", p_devtest)
 
@@ -398,6 +405,10 @@ def train_and_evaluate(
         "device": torch.cuda.get_device_name(0) if use_cuda else "cpu",
         "precision": "bf16" if use_bf16 else ("fp16" if use_fp16 else "fp32"),
         "seconds": elapsed,
+        "train_seconds": train_seconds,
+        "predict_seconds": predict_seconds,
+        "n_train": len(ds_train),
+        "n_predicted": len(ds_dev) + len(ds_devtest),
         "epoch_history": epoch_history,
         "dev@0.5": res_05,
         "dev_tuned_threshold": round(thr_tuned, 4),

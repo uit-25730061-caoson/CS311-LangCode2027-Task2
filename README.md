@@ -46,5 +46,7 @@ python scripts/train_encoder.py --config configs/xlmr_base.yaml
 
 Kết quả các lần chạy được tổng hợp trong `reports/results.csv`.
 
+Mô hình lớn (Qwen3-4B) được train trên Kaggle bằng `notebooks/kaggle_qwen3_4b.ipynb`: notebook clone repo này và chạy `scripts/train_encoder.py` với `configs/qwen3_4b_lora_ht_kaggle.yaml`.
+
 ## 4. Tải dữ liệu
 Tải `train.csv`, `dev.csv`, `devtest.csv` từ [trang Data chính thức](https://langcode2027.github.io/task2/data/) và đặt vào thư mục `data/raw/`.
