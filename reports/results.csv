@@ -3,3 +3,4 @@ date,system,model_id,seed,max_length,dev_safety_05,dev_ru_05,dev_rs_05,dev_safet
 2026-12-16,bert_base_en,google-bert/bert-base-uncased,42,256,58.64,84.46,74.18,58.72,,0a6e9d1,
 2026-12-16,xlmr_base,FacebookAI/xlm-roberta-base,42,256,77.74,91.92,85.82,78.16,,0a6e9d1,
 2026-12-16,mdeberta_v3_base,microsoft/mdeberta-v3-base,42,256,0.00,0.00,100.00,0.00,,0a6e9d1,collapsed: eval_loss stuck at 0.693 (constant prediction) with lr 2e-5 bf16
+2026-12-17,qwen3_1p7b_lora,Qwen/Qwen3-1.7B-Base LoRA r16,42,256,83.86,92.22,91.64,84.08,,5ca7e3e,2 epochs 91 min on RTX 5060; transliterated 77.54 / code-mixed 88.69 / long 15.91
