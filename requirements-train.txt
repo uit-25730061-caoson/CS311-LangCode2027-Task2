@@ -1,0 +1,12 @@
+# Training / inference dependencies (GPU). CI only installs requirements.txt.
+# RTX 50xx (Blackwell) needs a CUDA 12.8+ build of PyTorch:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+#   pip install -r requirements-train.txt
+-r requirements.txt
+torch>=2.7.0
+transformers>=4.51.0
+datasets>=3.0.0
+accelerate>=1.0.0
+peft>=0.15.0
+sentencepiece>=0.2.0
+protobuf>=4.25.0

@@ -1,0 +1,5 @@
+date,system,model_id,seed,max_length,dev_safety_05,dev_ru_05,dev_rs_05,dev_safety_tuned,devtest_codabench,git_commit,note
+2026-12-16,tfidf,char2-5+word1-2 logreg C=8,-,-,74.60,91.16,83.44,74.70,75.32,0a6e9d1,CodaBench submission 1115730
+2026-12-16,bert_base_en,google-bert/bert-base-uncased,42,256,58.64,84.46,74.18,58.72,,0a6e9d1,
+2026-12-16,xlmr_base,FacebookAI/xlm-roberta-base,42,256,77.74,91.92,85.82,78.16,,0a6e9d1,
+2026-12-16,mdeberta_v3_base,microsoft/mdeberta-v3-base,42,256,0.00,0.00,100.00,0.00,,0a6e9d1,collapsed: eval_loss stuck at 0.693 (constant prediction) with lr 2e-5 bf16

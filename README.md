@@ -37,5 +37,14 @@ pip install -r requirements.txt
 pytest
 ```
 
+Để huấn luyện mô hình trên GPU (RTX 50xx cần PyTorch bản CUDA 12.8+):
+```powershell
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+pip install -r requirements-train.txt
+python scripts/train_encoder.py --config configs/xlmr_base.yaml
+```
+
+Kết quả các lần chạy được tổng hợp trong `reports/results.csv`.
+
 ## 4. Tải dữ liệu
 Tải `train.csv`, `dev.csv`, `devtest.csv` từ [trang Data chính thức](https://langcode2027.github.io/task2/data/) và đặt vào thư mục `data/raw/`.
