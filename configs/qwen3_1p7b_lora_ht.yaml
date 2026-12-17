@@ -8,9 +8,9 @@ epochs: 2.0
 lr: 1.0e-4
 weight_decay: 0.01
 warmup_ratio: 0.05
-train_batch_size: 8
-eval_batch_size: 32
-grad_accum_steps: 4
+train_batch_size: 4
+eval_batch_size: 16
+grad_accum_steps: 8
 bf16: true
 fp16: false
 gradient_checkpointing: true
