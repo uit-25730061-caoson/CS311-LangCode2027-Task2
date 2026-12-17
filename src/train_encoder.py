@@ -52,6 +52,12 @@ class EncoderConfig:
     save_best_model: bool = False
     max_train_samples: Optional[int] = None
     max_eval_samples: Optional[int] = None
+    # Decoder LLMs (e.g. Qwen) as classifiers: load weights in bf16 and train LoRA adapters + the score head.
+    model_dtype: str = "float32"  # "float32" | "bfloat16"
+    lora_r: int = 0  # 0 disables LoRA (full fine-tuning)
+    lora_alpha: int = 32
+    lora_dropout: float = 0.05
+    lora_target_modules: Optional[List[str]] = None
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "EncoderConfig":
@@ -116,6 +122,29 @@ def append_run_log(runs_csv: Path, row: Dict[str, Any]) -> None:
         if write_header:
             writer.writeheader()
         writer.writerow(row)
+
+
+DEFAULT_LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+def apply_lora(model: Any, cfg: EncoderConfig) -> Any:
+    """Wrap a sequence classifier with LoRA adapters; adapters and the classification head train in fp32."""
+    import torch
+    from peft import LoraConfig, TaskType, get_peft_model
+
+    lora_cfg = LoraConfig(
+        task_type=TaskType.SEQ_CLS,
+        r=cfg.lora_r,
+        lora_alpha=cfg.lora_alpha,
+        lora_dropout=cfg.lora_dropout,
+        target_modules=cfg.lora_target_modules or DEFAULT_LORA_TARGETS,
+    )
+    model = get_peft_model(model, lora_cfg)
+    # Keep every trainable tensor in fp32 so the optimizer state is not bf16 (bf16 AMP still runs the matmuls).
+    for param in model.parameters():
+        if param.requires_grad:
+            param.data = param.data.to(torch.float32)
+    return model
 
 
 def _tokenize_texts(tokenizer: Any, texts: List[str], max_length: int, tail_ratio: float) -> Dict[str, List[List[int]]]:
@@ -185,6 +214,8 @@ def train_and_evaluate(
 
     t0 = time.time()
     tokenizer = AutoTokenizer.from_pretrained(cfg.model_id)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
 
     def make_ds(df: pd.DataFrame, with_labels: bool = True) -> Dataset:
         payload: Dict[str, Any] = {"text": df["prompt"].astype(str).tolist()}
@@ -203,12 +234,24 @@ def train_and_evaluate(
     ds_devtest = make_ds(devtest_df, with_labels=False)
 
     import transformers
+    if cfg.model_dtype not in ("float32", "bfloat16"):
+        raise ValueError(f"model_dtype must be 'float32' or 'bfloat16', got {cfg.model_dtype!r}")
+    load_dtype = getattr(torch, cfg.model_dtype)
     load_kw: Dict[str, Any] = dict(num_labels=2, id2label=ID2LABEL, label2id=LABEL2ID)
     if int(transformers.__version__.split(".")[0]) >= 5:
-        load_kw["dtype"] = torch.float32
+        load_kw["dtype"] = load_dtype
+        # v5 enables Hub kernels by default when `kernels` is installed; they need Triton, which Windows lacks.
+        load_kw["use_kernels"] = False
     else:
-        load_kw["torch_dtype"] = torch.float32
+        load_kw["torch_dtype"] = load_dtype
     model = AutoModelForSequenceClassification.from_pretrained(cfg.model_id, **load_kw)
+    # Decoder classifiers pool the last non-pad token, so the model must know the pad id.
+    if model.config.pad_token_id is None:
+        model.config.pad_token_id = tokenizer.pad_token_id
+    if cfg.lora_r > 0:
+        if cfg.gradient_checkpointing:
+            model.enable_input_require_grads()
+        model = apply_lora(model, cfg)
 
     use_cuda = torch.cuda.is_available()
     use_bf16 = bool(cfg.bf16 and use_cuda and torch.cuda.is_bf16_supported())

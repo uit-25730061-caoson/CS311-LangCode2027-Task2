@@ -62,6 +62,39 @@ def test_unknown_yaml_key_raises(tmp_path: Path):
         EncoderConfig.from_yaml(bad)
 
 
+def test_lora_config_fields_parse():
+    cfg = EncoderConfig.from_yaml(ROOT / "configs" / "qwen3_1p7b_lora.yaml")
+    assert cfg.lora_r > 0
+    assert cfg.model_dtype == "bfloat16"
+
+
+def test_apply_lora_trains_only_adapters_and_head_in_fp32():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("peft")
+    transformers = pytest.importorskip("transformers")
+    from src.train_encoder import apply_lora
+
+    tiny = transformers.Qwen2Config(
+        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, num_labels=2, pad_token_id=0,
+    )
+    model = transformers.Qwen2ForSequenceClassification(tiny).to(torch.bfloat16)
+    cfg = EncoderConfig(run_name="t", model_id="tiny", lora_r=4, lora_alpha=8)
+    peft_model = apply_lora(model, cfg)
+
+    trainable = {n: p for n, p in peft_model.named_parameters() if p.requires_grad}
+    assert trainable, "LoRA must leave some parameters trainable"
+    assert all(("lora_" in n) or ("score" in n) for n in trainable)
+    assert all(p.dtype == torch.float32 for p in trainable.values())
+    frozen_dtypes = {p.dtype for n, p in peft_model.named_parameters() if not p.requires_grad}
+    assert frozen_dtypes == {torch.bfloat16}
+
+    # Training/eval run under bf16 autocast (Trainer bf16=True), which reconciles bf16 base and fp32 head.
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        out = peft_model(input_ids=torch.tensor([[5, 6, 7, 0]]), attention_mask=torch.tensor([[1, 1, 1, 0]]))
+    assert out.logits.shape == (1, 2)
+
+
 def test_export_error_cases_orders_by_margin():
     df = pd.DataFrame(
         {
