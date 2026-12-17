@@ -147,18 +147,35 @@ def apply_lora(model: Any, cfg: EncoderConfig) -> Any:
     return model
 
 
+def special_token_affixes(tokenizer: Any) -> tuple[List[int], List[int]]:
+    """Return the special-token ids a tokenizer adds before/after a single sequence.
+
+    Derived by encoding a probe with and without special tokens, because transformers v5 tokenizers no
+    longer all expose build_inputs_with_special_tokens / num_special_tokens_to_add.
+    (XLM-R: [<s>], [</s>]; Qwen: [], [].)
+    """
+    probe = "hello world"
+    with_sp = list(tokenizer(probe, add_special_tokens=True)["input_ids"])
+    without = list(tokenizer(probe, add_special_tokens=False)["input_ids"])
+    n = len(without)
+    for i in range(len(with_sp) - n + 1):
+        if with_sp[i : i + n] == without:
+            return with_sp[:i], with_sp[i + n :]
+    raise ValueError("Could not locate the content tokens inside the special-token encoding.")
+
+
 def _tokenize_texts(tokenizer: Any, texts: List[str], max_length: int, tail_ratio: float) -> Dict[str, List[List[int]]]:
     if tail_ratio == 0.0:
         enc = tokenizer(texts, truncation=True, max_length=max_length)
         return {k: enc[k] for k in enc.keys()}
-    num_special = tokenizer.num_special_tokens_to_add(pair=False)
-    content_budget = max(1, max_length - num_special)
+    prefix, suffix = special_token_affixes(tokenizer)
+    content_budget = max(1, max_length - len(prefix) - len(suffix))
     raw_ids = tokenizer(texts, add_special_tokens=False, truncation=False)["input_ids"]
     input_ids: List[List[int]] = []
     attention_mask: List[List[int]] = []
     for ids in raw_ids:
         trimmed = truncate_head_tail_ids(ids, content_budget, tail_ratio=tail_ratio)
-        full_ids = tokenizer.build_inputs_with_special_tokens(trimmed)
+        full_ids = prefix + list(trimmed) + suffix
         input_ids.append(full_ids)
         attention_mask.append([1] * len(full_ids))
     out_enc: Dict[str, List[List[int]]] = {"input_ids": input_ids, "attention_mask": attention_mask}

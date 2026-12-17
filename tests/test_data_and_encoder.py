@@ -95,6 +95,37 @@ def test_apply_lora_trains_only_adapters_and_head_in_fp32():
     assert out.logits.shape == (1, 2)
 
 
+class _FakeTokenizer:
+    """Word-level tokenizer adding <s>=0 / </s>=2 like XLM-R, with no build_inputs_with_special_tokens."""
+
+    model_input_names = ["input_ids", "attention_mask"]
+
+    def __call__(self, texts, add_special_tokens=True, truncation=False, max_length=None):
+        single = isinstance(texts, str)
+        batch = [texts] if single else texts
+        out = []
+        for t in batch:
+            ids = [10 + len(w) for w in t.split()]
+            out.append([0] + ids + [2] if add_special_tokens else ids)
+        return {"input_ids": out[0] if single else out}
+
+
+def test_special_token_affixes_and_head_tail_tokenization():
+    from src.train_encoder import _tokenize_texts, special_token_affixes
+
+    tok = _FakeTokenizer()
+    assert special_token_affixes(tok) == ([0], [2])
+    text = " ".join("w" * (i % 5 + 1) for i in range(20))  # 20 content tokens
+    enc = _tokenize_texts(tok, [text, "a bb"], max_length=10, tail_ratio=0.75)
+    long_ids, short_ids = enc["input_ids"]
+    assert len(long_ids) == 10 and long_ids[0] == 0 and long_ids[-1] == 2
+    content = tok(text, add_special_tokens=False)["input_ids"]
+    # budget 8 -> 2 head + 6 tail
+    assert long_ids[1:-1] == content[:2] + content[-6:]
+    assert short_ids == [0, 11, 12, 2]
+    assert enc["attention_mask"][1] == [1, 1, 1, 1]
+
+
 def test_export_error_cases_orders_by_margin():
     df = pd.DataFrame(
         {
