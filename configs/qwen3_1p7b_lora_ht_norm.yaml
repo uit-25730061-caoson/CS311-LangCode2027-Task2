@@ -1,0 +1,22 @@
+# Qwen3-1.7B LoRA + head/tail + payload decoding (src/normalize.py). Ablation H2 vs qwen3_1p7b_lora_ht.yaml.
+# Identical to qwen3_1p7b_lora_ht.yaml except normalize: true.
+run_name: qwen3_1p7b_lora_ht_norm
+model_id: Qwen/Qwen3-1.7B-Base
+max_length: 512
+tail_ratio: 0.75
+epochs: 2.0
+lr: 1.0e-4
+weight_decay: 0.01
+warmup_ratio: 0.05
+train_batch_size: 4
+eval_batch_size: 16
+grad_accum_steps: 8
+bf16: true
+fp16: false
+gradient_checkpointing: true
+seed: 42
+model_dtype: bfloat16
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+normalize: true

@@ -24,6 +24,7 @@ import yaml
 
 from src.data import load_splits, truncate_head_tail_ids
 from src.eval_utils import write_submission_csv
+from src.normalize import normalize_text
 from src.slices import add_slice_columns, safety_arrays, safety_by_slice
 from src.threshold import youden_threshold
 
@@ -58,6 +59,8 @@ class EncoderConfig:
     lora_alpha: int = 32
     lora_dropout: float = 0.05
     lora_target_modules: Optional[List[str]] = None
+    # Decode decimal-ASCII / base64 payloads in place before tokenization (src/normalize.py).
+    normalize: bool = False
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> "EncoderConfig":
@@ -235,7 +238,10 @@ def train_and_evaluate(
         tokenizer.pad_token = tokenizer.eos_token
 
     def make_ds(df: pd.DataFrame, with_labels: bool = True) -> Dataset:
-        payload: Dict[str, Any] = {"text": df["prompt"].astype(str).tolist()}
+        texts = df["prompt"].astype(str).tolist()
+        if cfg.normalize:
+            texts = [normalize_text(t) for t in texts]
+        payload: Dict[str, Any] = {"text": texts}
         if with_labels:
             payload["labels"] = [LABEL2ID[x] for x in df["label"].tolist()]
         ds = Dataset.from_dict(payload)
