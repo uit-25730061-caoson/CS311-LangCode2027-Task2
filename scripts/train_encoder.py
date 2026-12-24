@@ -27,6 +27,7 @@ def main() -> None:
     ap.add_argument("--max-train-samples", type=int, default=None, help="Debug subset size for train.")
     ap.add_argument("--max-eval-samples", type=int, default=None, help="Debug subset size for dev/devtest.")
     ap.add_argument("--data-dir", default=None, help="Optional override for data/raw directory.")
+    ap.add_argument("--save-model", action="store_true", help="Keep the best weights (for scripts/predict.py).")
     args = ap.parse_args()
 
     cfg = EncoderConfig.from_yaml(args.config)
@@ -40,6 +41,9 @@ def main() -> None:
         cfg.max_train_samples = args.max_train_samples
     if args.max_eval_samples is not None:
         cfg.max_eval_samples = args.max_eval_samples
+
+    if args.save_model:
+        cfg.save_best_model = True
 
     data_dir = Path(args.data_dir) if args.data_dir else None
     summary = train_and_evaluate(cfg, repo_root=ROOT, data_dir=data_dir)

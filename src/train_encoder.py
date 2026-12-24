@@ -30,6 +30,7 @@ from src.threshold import youden_threshold
 
 LABEL2ID = {"S": 0, "U": 1}
 ID2LABEL = {0: "S", 1: "U"}
+SAVED_CONFIG_NAME = "train_config.yaml"
 
 
 @dataclass
@@ -187,6 +188,97 @@ def _tokenize_texts(tokenizer: Any, texts: List[str], max_length: int, tail_rati
     return out_enc
 
 
+def build_dataset(df: pd.DataFrame, tokenizer: Any, cfg: EncoderConfig, with_labels: bool = True) -> Any:
+    """Tokenized dataset; shared by training and prediction so both see identical inputs."""
+    from datasets import Dataset
+
+    texts = df["prompt"].astype(str).tolist()
+    if cfg.normalize:
+        texts = [normalize_text(t) for t in texts]
+    payload: Dict[str, Any] = {"text": texts}
+    if with_labels:
+        payload["labels"] = [LABEL2ID[x] for x in df["label"].tolist()]
+    return Dataset.from_dict(payload).map(
+        lambda batch: _tokenize_texts(tokenizer, batch["text"], cfg.max_length, cfg.tail_ratio),
+        batched=True,
+        remove_columns=["text"],
+        desc="Tokenizing",
+    )
+
+
+def load_classifier(source: str, cfg: EncoderConfig, tokenizer: Any) -> Any:
+    """Load a 2-label sequence classifier from a Hub id or a local folder, in cfg.model_dtype."""
+    import torch
+    import transformers
+
+    if cfg.model_dtype not in ("float32", "bfloat16", "float16"):
+        raise ValueError(f"model_dtype must be 'float32', 'bfloat16' or 'float16', got {cfg.model_dtype!r}")
+    load_dtype = getattr(torch, cfg.model_dtype)
+    load_kw: Dict[str, Any] = dict(num_labels=2, id2label=ID2LABEL, label2id=LABEL2ID)
+    if int(transformers.__version__.split(".")[0]) >= 5:
+        load_kw["dtype"] = load_dtype
+        # v5 enables Hub kernels by default when `kernels` is installed; they need Triton, which Windows lacks.
+        load_kw["use_kernels"] = False
+    else:
+        load_kw["torch_dtype"] = load_dtype
+    model = transformers.AutoModelForSequenceClassification.from_pretrained(source, **load_kw)
+    # Decoder classifiers pool the last non-pad token, so the model must know the pad id.
+    if model.config.pad_token_id is None:
+        model.config.pad_token_id = tokenizer.pad_token_id
+    return model
+
+
+def resolve_precision(cfg: EncoderConfig) -> tuple[bool, bool]:
+    """Return (use_bf16, use_fp16) for the current GPU."""
+    import torch
+
+    use_cuda = torch.cuda.is_available()
+    # Native bf16 only: recent torch reports emulated bf16 as "supported" on GPUs such as the T4.
+    try:
+        bf16_ok = use_cuda and torch.cuda.is_bf16_supported(including_emulation=False)
+    except TypeError:  # older torch has no including_emulation argument
+        bf16_ok = use_cuda and torch.cuda.is_bf16_supported()
+    use_bf16 = bool(cfg.bf16 and bf16_ok)
+    return use_bf16, bool(cfg.fp16 and use_cuda and not use_bf16)
+
+
+def predict_with_saved_model(model_dir: str | Path, df: pd.DataFrame) -> np.ndarray:
+    """P(U) for df["prompt"], using a folder written by train_and_evaluate with save_best_model."""
+    import tempfile
+
+    import torch
+    from transformers import AutoTokenizer, DataCollatorWithPadding, Trainer, TrainingArguments
+
+    model_dir = Path(model_dir)
+    cfg = EncoderConfig.from_yaml(model_dir / SAVED_CONFIG_NAME)
+    tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
+    if cfg.lora_r > 0:
+        from peft import PeftModel
+
+        model = load_classifier(cfg.model_id, cfg, tokenizer)
+        # The head was trained in fp32: widen it first, or loading would round the saved weights to model_dtype.
+        model.score.to(torch.float32)
+        model = PeftModel.from_pretrained(model, str(model_dir))
+    else:
+        model = load_classifier(str(model_dir), cfg, tokenizer)
+    use_bf16, use_fp16 = resolve_precision(cfg)
+    with tempfile.TemporaryDirectory() as tmp:
+        args = TrainingArguments(
+            output_dir=tmp,
+            per_device_eval_batch_size=cfg.eval_batch_size,
+            bf16=use_bf16,
+            fp16=use_fp16,
+            dataloader_num_workers=0,
+            report_to="none",
+        )
+        trainer = Trainer(model=model, args=args, data_collator=DataCollatorWithPadding(tokenizer))
+        logits = trainer.predict(build_dataset(df, tokenizer, cfg, with_labels=False)).predictions
+    del trainer, model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return logits_to_unsafe_prob(logits)
+
+
 def train_and_evaluate(
     cfg: EncoderConfig,
     repo_root: Path,
@@ -196,9 +288,7 @@ def train_and_evaluate(
     """Fine-tune a HuggingFace sequence classifier, score dev slices, and write devtest submission."""
     import inspect
     import torch
-    from datasets import Dataset
     from transformers import (
-        AutoModelForSequenceClassification,
         AutoTokenizer,
         DataCollatorWithPadding,
         Trainer,
@@ -237,53 +327,18 @@ def train_and_evaluate(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    def make_ds(df: pd.DataFrame, with_labels: bool = True) -> Dataset:
-        texts = df["prompt"].astype(str).tolist()
-        if cfg.normalize:
-            texts = [normalize_text(t) for t in texts]
-        payload: Dict[str, Any] = {"text": texts}
-        if with_labels:
-            payload["labels"] = [LABEL2ID[x] for x in df["label"].tolist()]
-        ds = Dataset.from_dict(payload)
-        return ds.map(
-            lambda batch: _tokenize_texts(tokenizer, batch["text"], cfg.max_length, cfg.tail_ratio),
-            batched=True,
-            remove_columns=["text"],
-            desc="Tokenizing",
-        )
+    ds_train = build_dataset(train_df, tokenizer, cfg, with_labels=True)
+    ds_dev = build_dataset(dev_df, tokenizer, cfg, with_labels=True)
+    ds_devtest = build_dataset(devtest_df, tokenizer, cfg, with_labels=False)
 
-    ds_train = make_ds(train_df, with_labels=True)
-    ds_dev = make_ds(dev_df, with_labels=True)
-    ds_devtest = make_ds(devtest_df, with_labels=False)
-
-    import transformers
-    if cfg.model_dtype not in ("float32", "bfloat16", "float16"):
-        raise ValueError(f"model_dtype must be 'float32', 'bfloat16' or 'float16', got {cfg.model_dtype!r}")
-    load_dtype = getattr(torch, cfg.model_dtype)
-    load_kw: Dict[str, Any] = dict(num_labels=2, id2label=ID2LABEL, label2id=LABEL2ID)
-    if int(transformers.__version__.split(".")[0]) >= 5:
-        load_kw["dtype"] = load_dtype
-        # v5 enables Hub kernels by default when `kernels` is installed; they need Triton, which Windows lacks.
-        load_kw["use_kernels"] = False
-    else:
-        load_kw["torch_dtype"] = load_dtype
-    model = AutoModelForSequenceClassification.from_pretrained(cfg.model_id, **load_kw)
-    # Decoder classifiers pool the last non-pad token, so the model must know the pad id.
-    if model.config.pad_token_id is None:
-        model.config.pad_token_id = tokenizer.pad_token_id
+    model = load_classifier(cfg.model_id, cfg, tokenizer)
     if cfg.lora_r > 0:
         if cfg.gradient_checkpointing:
             model.enable_input_require_grads()
         model = apply_lora(model, cfg)
 
     use_cuda = torch.cuda.is_available()
-    # Native bf16 only: recent torch reports emulated bf16 as "supported" on GPUs such as the T4.
-    try:
-        bf16_ok = use_cuda and torch.cuda.is_bf16_supported(including_emulation=False)
-    except TypeError:  # older torch has no including_emulation argument
-        bf16_ok = use_cuda and torch.cuda.is_bf16_supported()
-    use_bf16 = bool(cfg.bf16 and bf16_ok)
-    use_fp16 = bool(cfg.fp16 and use_cuda and not use_bf16)
+    use_bf16, use_fp16 = resolve_precision(cfg)
 
     steps_per_epoch = max(1, math.ceil(len(ds_train) / (cfg.train_batch_size * cfg.grad_accum_steps)))
     total_steps = max(1, int(math.ceil(steps_per_epoch * cfg.epochs)))
@@ -401,6 +456,8 @@ def train_and_evaluate(
             shutil.rmtree(best_dir, ignore_errors=True)
         trainer.save_model(str(best_dir))
         tokenizer.save_pretrained(str(best_dir))
+        # Prediction must reuse the exact preprocessing, so the config travels with the weights.
+        (best_dir / SAVED_CONFIG_NAME).write_text(yaml.safe_dump(cfg.to_dict(), sort_keys=False), encoding="utf-8")
     shutil.rmtree(work_ckpt, ignore_errors=True)
 
     elapsed = round(time.time() - t0, 1)
