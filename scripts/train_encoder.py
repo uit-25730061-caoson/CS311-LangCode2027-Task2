@@ -3,6 +3,7 @@
 usage:
     python scripts/train_encoder.py --config configs/xlmr_base.yaml
     python scripts/train_encoder.py --config configs/xlmr_base.yaml --seed 13 --run-name xlmr_base_s13
+    torchrun --nproc_per_node 2 scripts/train_encoder.py --config ...   # two GPUs, same effective batch size
 """
 
 from __future__ import annotations
@@ -47,7 +48,8 @@ def main() -> None:
 
     data_dir = Path(args.data_dir) if args.data_dir else None
     summary = train_and_evaluate(cfg, repo_root=ROOT, data_dir=data_dir)
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    if summary:  # empty on non-main torchrun ranks
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ python scripts/train_encoder.py --config configs/xlmr_base.yaml
 
 Kết quả các lần chạy được tổng hợp trong `reports/results.csv`.
 
-Mô hình lớn (Qwen3-4B) được train trên Kaggle bằng `notebooks/kaggle_qwen3_4b.ipynb`: notebook clone repo này và chạy `scripts/train_encoder.py` với `configs/qwen3_4b_lora_ht_norm_kaggle.yaml`.
+Mô hình lớn (Qwen3-4B) được train trên Kaggle bằng `notebooks/kaggle_qwen3_4b.ipynb`: notebook clone repo này và chạy `scripts/train_encoder.py` với `configs/qwen3_4b_lora_ht_norm_e3_kaggle.yaml`.
 
 Dự đoán tập test bằng bản ghép 4B + 1.7B chạy trên Kaggle với `notebooks/kaggle_predict_test.ipynb`.
 

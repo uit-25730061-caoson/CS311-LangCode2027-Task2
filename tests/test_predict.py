@@ -2,7 +2,7 @@ import pandas as pd
 import pytest
 
 from scripts.predict import read_probs_for_ids
-from src.train_encoder import EncoderConfig, config_for_prediction
+from src.train_encoder import EncoderConfig, config_for_prediction, grad_accum_per_process
 
 
 @pytest.mark.parametrize("bf16_native, expected", [(True, (True, False, "bfloat16")), (False, (False, True, "float16"))])
@@ -28,3 +28,10 @@ def test_read_probs_rejects_missing_and_duplicate_ids(tmp_path):
     pd.DataFrame({"id": ["a", "a"], "p_unsafe": [0.1, 0.2]}).to_csv(fp, index=False)
     with pytest.raises(ValueError, match="duplicate"):
         read_probs_for_ids(fp, pd.Series(["a"]))
+
+
+def test_grad_accum_keeps_effective_batch_size():
+    cfg = EncoderConfig(run_name="r", model_id="m", train_batch_size=4, grad_accum_steps=8)
+    assert [grad_accum_per_process(cfg, n) * n for n in (1, 2, 4)] == [8, 8, 8]
+    with pytest.raises(ValueError, match="divisible"):
+        grad_accum_per_process(cfg, 3)

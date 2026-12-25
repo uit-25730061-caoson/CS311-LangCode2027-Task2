@@ -1,0 +1,23 @@
+# Qwen3-4B LoRA + head/tail + payload decoding, 3 epochs, for two Kaggle T4s (torchrun --nproc_per_node 2, fp16).
+# Identical to qwen3_4b_lora_ht_norm_kaggle.yaml (dev 90.78, 1.5 epochs) except the epochs; the notebook lowers them to fit 12 h.
+run_name: qwen3_4b_lora_ht_norm_e3
+model_id: Qwen/Qwen3-4B-Base
+max_length: 512
+tail_ratio: 0.75
+epochs: 3.0
+lr: 1.0e-4
+weight_decay: 0.01
+warmup_ratio: 0.05
+train_batch_size: 4
+eval_batch_size: 16
+grad_accum_steps: 8
+bf16: false
+fp16: true
+gradient_checkpointing: true
+seed: 42
+model_dtype: float16
+lora_r: 16
+lora_alpha: 32
+lora_dropout: 0.05
+normalize: true
+save_best_model: true

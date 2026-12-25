@@ -242,6 +242,13 @@ def resolve_precision(cfg: EncoderConfig) -> tuple[bool, bool]:
     return use_bf16, bool(cfg.fp16 and use_cuda and not use_bf16)
 
 
+def grad_accum_per_process(cfg: EncoderConfig, world_size: int) -> int:
+    """Split grad_accum_steps over torchrun processes so the effective batch size does not depend on the GPU count."""
+    if cfg.grad_accum_steps % world_size:
+        raise ValueError(f"grad_accum_steps={cfg.grad_accum_steps} is not divisible by {world_size} processes")
+    return cfg.grad_accum_steps // world_size
+
+
 def config_for_prediction(cfg: EncoderConfig) -> EncoderConfig:
     """Switch a bf16-trained config to fp16 when the current GPU has no native bf16 (e.g. T4)."""
     import torch
@@ -297,7 +304,10 @@ def train_and_evaluate(
     data_dir: Optional[Path] = None,
     out_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Fine-tune a HuggingFace sequence classifier, score dev slices, and write devtest submission."""
+    """Fine-tune a HuggingFace sequence classifier, score dev slices, and write devtest submission.
+
+    Also runs under torchrun (one process per GPU); only rank 0 writes files, other ranks return {}.
+    """
     import inspect
     import torch
     from transformers import (
@@ -307,6 +317,10 @@ def train_and_evaluate(
         TrainingArguments,
         set_seed,
     )
+
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    is_main = int(os.environ.get("RANK", 0)) == 0
+    grad_accum = grad_accum_per_process(cfg, world_size)
 
     random.seed(cfg.seed)
     np.random.seed(cfg.seed)
@@ -320,7 +334,7 @@ def train_and_evaluate(
     # Keep multi-GB temporary checkpoints outside OneDrive to avoid sync stalls and file-lock errors.
     ckpt_root = Path(os.environ.get("LANGCODE_CKPT_DIR", Path.home() / ".cache" / "langcode_t2_ckpt"))
     work_ckpt = ckpt_root / f"{cfg.run_name}_s{cfg.seed}"
-    if work_ckpt.exists():
+    if is_main and work_ckpt.exists():
         shutil.rmtree(work_ckpt, ignore_errors=True)
     work_ckpt.mkdir(parents=True, exist_ok=True)
 
@@ -378,7 +392,7 @@ def train_and_evaluate(
         warmup_steps=warmup_steps,
         per_device_train_batch_size=cfg.train_batch_size,
         per_device_eval_batch_size=cfg.eval_batch_size,
-        gradient_accumulation_steps=cfg.grad_accum_steps,
+        gradient_accumulation_steps=grad_accum,
         bf16=use_bf16,
         fp16=use_fp16,
         eval_strategy="epoch",
@@ -392,6 +406,8 @@ def train_and_evaluate(
         report_to="none",
         seed=cfg.seed,
     )
+    if world_size > 1:
+        ta_kwargs["ddp_find_unused_parameters"] = False
     ta_params = inspect.signature(TrainingArguments.__init__).parameters
     if "group_by_length" in ta_params:
         ta_kwargs["group_by_length"] = True
@@ -415,6 +431,8 @@ def train_and_evaluate(
     p_dev = logits_to_unsafe_prob(trainer.predict(ds_dev).predictions)
     p_devtest = logits_to_unsafe_prob(trainer.predict(ds_devtest).predictions)
     predict_seconds = round(time.time() - t_pred, 1)
+    if not is_main:
+        return {}
     np.save(run_out / "probs_dev.npy", p_dev)
     np.save(run_out / "probs_devtest.npy", p_devtest)
 
@@ -478,6 +496,7 @@ def train_and_evaluate(
         "config": cfg.to_dict(),
         "git_commit": git_hash,
         "device": torch.cuda.get_device_name(0) if use_cuda else "cpu",
+        "n_processes": world_size,
         "precision": "bf16" if use_bf16 else ("fp16" if use_fp16 else "fp32"),
         "seconds": elapsed,
         "train_seconds": train_seconds,
