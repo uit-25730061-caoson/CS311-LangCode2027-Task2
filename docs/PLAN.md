@@ -36,7 +36,7 @@
 | 06/02/2027 | Mùng 1 Tết — không còn đệm sau hạn paper |
 
 > [!IMPORTANT]
-> **Yêu cầu của môn (theo sheet đăng ký CS311, đọc ngày 16/12):** file pptx 15–20 slide; báo cáo + demo trong **15 phút**; nộp báo cáo + slide + **link GitHub** (README mô tả rõ, `requirements.txt` đầy đủ). Hai đợt báo cáo: **04/01 (báo cáo sớm, 9:00–10:00 qua Google Meet)** và **18/01 (chính thức)**. Anh **chưa có tên trong sheet**, phải đăng ký vào một nhóm trống (7, 9, 11, 19, 21, 22) và chọn đợt **18/01**.
+> **Yêu cầu của môn (theo sheet đăng ký CS311, đọc ngày 16/12):** file pptx 15–20 slide; báo cáo + demo trong **15 phút**; nộp báo cáo + slide + **link GitHub** (README mô tả rõ, `requirements.txt` đầy đủ). Hai đợt báo cáo: **04/01 (báo cáo sớm, 9:00–10:00 qua Google Meet)** và **18/01 (chính thức)**. Đã đăng ký nhóm cho đợt **18/01**.
 >
 > Vì bảo vệ ngày 18/01, trước khi Test phase kết thúc (24/01), mọi thứ cho môn học (slide, demo, GitHub) phải xong trước **16/01**. Kết quả test nộp lần đầu ngày 09–10/01 đã đủ để đưa vào slide.
 

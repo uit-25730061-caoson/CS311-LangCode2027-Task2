@@ -2,6 +2,16 @@ import pandas as pd
 import pytest
 
 from scripts.predict import read_probs_for_ids
+from src.train_encoder import EncoderConfig, config_for_prediction
+
+
+@pytest.mark.parametrize("bf16_native, expected", [(True, (True, False, "bfloat16")), (False, (False, True, "float16"))])
+def test_bf16_model_predicts_in_fp16_without_native_bf16(monkeypatch, bf16_native, expected):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda **kw: bf16_native)
+    cfg = config_for_prediction(EncoderConfig(run_name="r", model_id="m", bf16=True, model_dtype="bfloat16"))
+    assert (cfg.bf16, cfg.fp16, cfg.model_dtype) == expected
 
 
 def test_read_probs_aligns_by_id(tmp_path):

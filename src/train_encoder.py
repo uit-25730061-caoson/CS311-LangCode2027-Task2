@@ -242,6 +242,17 @@ def resolve_precision(cfg: EncoderConfig) -> tuple[bool, bool]:
     return use_bf16, bool(cfg.fp16 and use_cuda and not use_bf16)
 
 
+def config_for_prediction(cfg: EncoderConfig) -> EncoderConfig:
+    """Switch a bf16-trained config to fp16 when the current GPU has no native bf16 (e.g. T4)."""
+    import torch
+
+    use_bf16, _ = resolve_precision(cfg)
+    if not cfg.bf16 or use_bf16 or not torch.cuda.is_available():
+        return cfg
+    dtype = "float16" if cfg.model_dtype == "bfloat16" else cfg.model_dtype
+    return dataclasses.replace(cfg, bf16=False, fp16=True, model_dtype=dtype)
+
+
 def predict_with_saved_model(model_dir: str | Path, df: pd.DataFrame) -> np.ndarray:
     """P(U) for df["prompt"], using a folder written by train_and_evaluate with save_best_model."""
     import tempfile
@@ -250,7 +261,7 @@ def predict_with_saved_model(model_dir: str | Path, df: pd.DataFrame) -> np.ndar
     from transformers import AutoTokenizer, DataCollatorWithPadding, Trainer, TrainingArguments
 
     model_dir = Path(model_dir)
-    cfg = EncoderConfig.from_yaml(model_dir / SAVED_CONFIG_NAME)
+    cfg = config_for_prediction(EncoderConfig.from_yaml(model_dir / SAVED_CONFIG_NAME))
     tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
     if cfg.lora_r > 0:
         from peft import PeftModel
@@ -262,6 +273,7 @@ def predict_with_saved_model(model_dir: str | Path, df: pd.DataFrame) -> np.ndar
     else:
         model = load_classifier(str(model_dir), cfg, tokenizer)
     use_bf16, use_fp16 = resolve_precision(cfg)
+    print(f"{cfg.run_name}: {'bf16' if use_bf16 else 'fp16' if use_fp16 else 'full precision'}, {cfg.model_dtype}", flush=True)
     with tempfile.TemporaryDirectory() as tmp:
         args = TrainingArguments(
             output_dir=tmp,
