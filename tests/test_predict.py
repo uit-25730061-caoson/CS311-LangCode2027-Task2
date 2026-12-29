@@ -2,7 +2,7 @@ import pandas as pd
 import pytest
 
 from scripts.predict import read_probs_for_ids
-from src.train_encoder import EncoderConfig, config_for_prediction, grad_accum_per_process
+from src.train_encoder import EncoderConfig, config_for_prediction, grad_accum_per_process, mean_cross_entropy
 
 
 @pytest.mark.parametrize("bf16_native, expected", [(True, (True, False, "bfloat16")), (False, (False, True, "float16"))])
@@ -35,3 +35,9 @@ def test_grad_accum_keeps_effective_batch_size():
     assert [grad_accum_per_process(cfg, n) * n for n in (1, 2, 4)] == [8, 8, 8]
     with pytest.raises(ValueError, match="divisible"):
         grad_accum_per_process(cfg, 3)
+
+
+def test_mean_cross_entropy():
+    # log(2) when undecided; fp16 logits must not overflow
+    assert mean_cross_entropy([[0.0, 0.0], [3.0, 3.0]], [0, 1]) == pytest.approx(0.693147, abs=1e-5)
+    assert mean_cross_entropy([[800.0, -800.0]], [0]) == pytest.approx(0.0)

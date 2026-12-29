@@ -242,6 +242,13 @@ def resolve_precision(cfg: EncoderConfig) -> tuple[bool, bool]:
     return use_bf16, bool(cfg.fp16 and use_cuda and not use_bf16)
 
 
+def mean_cross_entropy(logits: np.ndarray, labels: np.ndarray) -> float:
+    """Mean two-class loss from the logits. HF's own eval_loss comes out multiplied by the GPU count under torchrun."""
+    z = np.asarray(logits, dtype=np.float64)
+    log_probs = z - np.logaddexp.reduce(z, axis=1, keepdims=True)
+    return float(-log_probs[np.arange(len(z)), np.asarray(labels)].mean())
+
+
 def grad_accum_per_process(cfg: EncoderConfig, world_size: int) -> int:
     """Split grad_accum_steps over torchrun processes so the effective batch size does not depend on the GPU count."""
     if cfg.grad_accum_steps % world_size:
@@ -377,6 +384,7 @@ def train_and_evaluate(
         m05 = safety_arrays(gold, pred_05)
         thr, j_tuned = youden_threshold((gold == "U").astype(int), p_u)
         return {
+            "ce_loss": mean_cross_entropy(eval_pred.predictions, eval_pred.label_ids),
             "safety": m05["score"],
             "R_U": m05["unsafe_recall"],
             "R_S": m05["safe_recall"],
@@ -469,7 +477,7 @@ def train_and_evaluate(
     epoch_history = [
         {
             "epoch": round(float(h["epoch"]), 2),
-            "eval_loss": round(float(h.get("eval_loss", 0.0)), 4),
+            "eval_loss": round(float(h["eval_ce_loss"]), 4),
             "safety": h["eval_safety"],
             "R_U": h["eval_R_U"],
             "R_S": h["eval_R_S"],
