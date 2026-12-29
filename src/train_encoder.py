@@ -405,7 +405,8 @@ def train_and_evaluate(
         fp16=use_fp16,
         eval_strategy="epoch",
         save_strategy="epoch",
-        load_best_model_at_end=True,
+        # With dev inside the training data its score is not held-out: keep the last epoch instead.
+        load_best_model_at_end=not cfg.train_on_train_plus_dev,
         metric_for_best_model="safety",
         greater_is_better=True,
         save_total_limit=2,
@@ -510,6 +511,7 @@ def train_and_evaluate(
         "train_seconds": train_seconds,
         "predict_seconds": predict_seconds,
         "n_train": len(ds_train),
+        "dev_in_training_data": cfg.train_on_train_plus_dev,
         "n_predicted": len(ds_dev) + len(ds_devtest),
         "epoch_history": epoch_history,
         "dev@0.5": res_05,
