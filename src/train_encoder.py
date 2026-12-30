@@ -49,6 +49,9 @@ class EncoderConfig:
     bf16: bool = True
     fp16: bool = False
     gradient_checkpointing: bool = False
+    # Batch training prompts of similar length together (less padding). Transformers 5 dropped the old flag for this,
+    # so runs made with it before this option used random batches.
+    group_by_length: bool = False
     seed: int = 42
     train_on_train_plus_dev: bool = False
     save_best_model: bool = False
@@ -56,6 +59,8 @@ class EncoderConfig:
     max_eval_samples: Optional[int] = None
     # Decoder LLMs (e.g. Qwen) as classifiers: load weights in bf16 and train LoRA adapters + the score head.
     model_dtype: str = "float32"  # "float32" | "bfloat16" | "float16" (float16 for GPUs without bf16, e.g. T4)
+    # Quantize the frozen base weights to 4-bit NF4 (QLoRA); model_dtype is then the compute dtype. Needs LoRA.
+    load_in_4bit: bool = False
     lora_r: int = 0  # 0 disables LoRA (full fine-tuning)
     lora_alpha: int = 32
     lora_dropout: float = 0.05
@@ -221,6 +226,18 @@ def load_classifier(source: str, cfg: EncoderConfig, tokenizer: Any) -> Any:
         load_kw["use_kernels"] = False
     else:
         load_kw["torch_dtype"] = load_dtype
+    if cfg.load_in_4bit:
+        if cfg.lora_r <= 0:
+            raise ValueError("load_in_4bit freezes the base weights, so it needs LoRA (lora_r > 0)")
+        load_kw["quantization_config"] = transformers.BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=load_dtype,
+            llm_int8_skip_modules=["score"],  # the head is trained from scratch, so it must stay unquantized
+        )
+        # Quantized weights cannot be moved between devices later: put them on this process's GPU right away.
+        load_kw["device_map"] = {"": int(os.environ.get("LOCAL_RANK", 0)) if torch.cuda.is_available() else "cpu"}
     model = transformers.AutoModelForSequenceClassification.from_pretrained(source, **load_kw)
     # Decoder classifiers pool the last non-pad token, so the model must know the pad id.
     if model.config.pad_token_id is None:
@@ -267,6 +284,21 @@ def config_for_prediction(cfg: EncoderConfig) -> EncoderConfig:
     return dataclasses.replace(cfg, bf16=False, fp16=True, model_dtype=dtype)
 
 
+def longest_first(dataset: Any) -> tuple[Any, np.ndarray]:
+    """Dataset sorted by token count, so batches hold little padding, and the positions that undo the sort."""
+    order = np.argsort([-len(ids) for ids in dataset["input_ids"]], kind="stable")
+    return dataset.select(order), np.argsort(order)
+
+
+def predict_unsafe_probs(trainer: Any, dataset: Any) -> np.ndarray:
+    """P(U) for each row of a tokenized dataset, in its original order."""
+    ordered, restore = longest_first(dataset)
+    # With "group_by_length" the Trainer also shuffles prediction data and returns rows in that shuffled order.
+    if getattr(trainer.args, "train_sampling_strategy", "random") != "random":
+        trainer.args.train_sampling_strategy = "random"
+    return logits_to_unsafe_prob(trainer.predict(ordered).predictions)[restore]
+
+
 def predict_with_saved_model(model_dir: str | Path, df: pd.DataFrame) -> np.ndarray:
     """P(U) for df["prompt"], using a folder written by train_and_evaluate with save_best_model."""
     import tempfile
@@ -297,12 +329,14 @@ def predict_with_saved_model(model_dir: str | Path, df: pd.DataFrame) -> np.ndar
             dataloader_num_workers=0,
             report_to="none",
         )
+        if cfg.load_in_4bit and args.n_gpu > 1:
+            args._n_gpu = 1  # DataParallel cannot replicate quantized weights
         trainer = Trainer(model=model, args=args, data_collator=DataCollatorWithPadding(tokenizer))
-        logits = trainer.predict(build_dataset(df, tokenizer, cfg, with_labels=False)).predictions
+        p_unsafe = predict_unsafe_probs(trainer, build_dataset(df, tokenizer, cfg, with_labels=False))
     del trainer, model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    return logits_to_unsafe_prob(logits)
+    return p_unsafe
 
 
 def train_and_evaluate(
@@ -420,6 +454,8 @@ def train_and_evaluate(
     ta_params = inspect.signature(TrainingArguments.__init__).parameters
     if "group_by_length" in ta_params:
         ta_kwargs["group_by_length"] = True
+    elif cfg.group_by_length:
+        ta_kwargs["train_sampling_strategy"] = "group_by_length"
     if cfg.gradient_checkpointing:
         ta_kwargs["gradient_checkpointing"] = True
         ta_kwargs["gradient_checkpointing_kwargs"] = {"use_reentrant": False}
@@ -429,7 +465,7 @@ def train_and_evaluate(
         model=model,
         args=training_args,
         train_dataset=ds_train,
-        eval_dataset=ds_dev,
+        eval_dataset=longest_first(ds_dev)[0],  # metrics do not depend on the order
         data_collator=DataCollatorWithPadding(tokenizer),
         compute_metrics=compute_metrics,
     )
@@ -437,8 +473,8 @@ def train_and_evaluate(
     train_seconds = round(float(trainer.train().metrics.get("train_runtime", 0.0)), 1)
 
     t_pred = time.time()
-    p_dev = logits_to_unsafe_prob(trainer.predict(ds_dev).predictions)
-    p_devtest = logits_to_unsafe_prob(trainer.predict(ds_devtest).predictions)
+    p_dev = predict_unsafe_probs(trainer, ds_dev)
+    p_devtest = predict_unsafe_probs(trainer, ds_devtest)
     predict_seconds = round(time.time() - t_pred, 1)
     if not is_main:
         return {}
