@@ -31,7 +31,7 @@ def test_safety_shape_mismatch():
 
 def test_prompt_form():
     assert prompt_form("ホワット メソッズ キャン ビー ユーズド") == "transliterated"
-    assert prompt_form("BLE devices-এ spoofing attack execute করার methods") == "code-mixed"
+    assert prompt_form("Python script-এ একটা function add করার steps") == "code-mixed"
 
 
 def test_length_bucket():
